@@ -289,8 +289,57 @@ def test_a_chunk_that_declares_an_absurd_length_is_refused_before_it_is_read():
     chunk = dataclasses.replace(
         cscb.parse_index(data).chunks[0], uncompressed_length=cscb.MAX_CHUNK_BYTES + 1
     )
+    assert chunk.block_count > 1
     with pytest.raises(BlockFormatError, match="more than the 1073741824 allowed"):
         cscb.decode_chunk(b"", api_pb2.GZIP, chunk)
+
+
+def one_block_chunk(payload: bytes) -> cscb.ChunkRecord:
+    return cscb.ChunkRecord(
+        index=0,
+        start_height=7,
+        end_height=8,
+        compressed_payload_offset=0,
+        compressed_length=0,
+        uncompressed_offset=0,
+        uncompressed_length=len(payload),
+        crc32=zlib.crc32(payload),
+        block_count=1,
+    )
+
+
+@pytest.mark.parametrize(
+    "compress",
+    [gzip.compress, zstandard.ZstdCompressor().compress, zstd_without_a_declared_size],
+    ids=["gzip", "zstd", "zstd without a declared size"],
+)
+def test_a_chunk_of_one_block_may_be_as_large_as_a_block(monkeypatch, compress):
+    payload = random.Random(1).randbytes(4096)
+    codec = api_pb2.GZIP if compress is gzip.compress else api_pb2.ZSTD
+    monkeypatch.setattr(cscb, "MAX_CHUNK_BYTES", 1000)
+    monkeypatch.setattr(cscb, "MAX_BLOCK_BYTES", len(payload))
+
+    assert cscb.decode_chunk(compress(payload), codec, one_block_chunk(payload)) == payload
+
+
+def test_a_chunk_of_one_block_larger_than_a_block_may_be_is_refused_before_it_is_read(monkeypatch):
+    payload = bytes(4096)
+    monkeypatch.setattr(cscb, "MAX_CHUNK_BYTES", 1000)
+    monkeypatch.setattr(cscb, "MAX_BLOCK_BYTES", len(payload) - 1)
+
+    with pytest.raises(BlockFormatError, match="more than the 4095 allowed"):
+        cscb.decode_chunk(b"", api_pb2.GZIP, one_block_chunk(payload))
+
+
+@pytest.mark.parametrize("block_count", [0, 2])
+def test_a_chunk_not_of_one_block_keeps_the_chunk_limit(monkeypatch, block_count):
+    payload = bytes(4096)
+    chunk = dataclasses.replace(one_block_chunk(payload), end_height=9, block_count=block_count)
+    monkeypatch.setattr(cscb, "MAX_CHUNK_BYTES", 1000)
+    monkeypatch.setattr(cscb, "MAX_BLOCK_BYTES", len(payload))
+
+    with pytest.raises(BlockFormatError, match="more than the 1000 allowed"):
+        cscb.decode_chunk(gzip.compress(payload), api_pb2.GZIP, chunk)
 
 
 @pytest.mark.parametrize(
@@ -437,3 +486,70 @@ def test_decompress_takes_a_size_or_a_limit_not_both():
 def test_decompress_refuses_an_unknown_compression():
     with pytest.raises(BlockFormatError, match="unsupported compression"):
         cscb.decompress(b"data", 99)
+
+
+def test_a_block_too_large_for_a_shared_chunk_is_read_from_a_chunk_of_its_own(monkeypatch):
+    data, blocks = load("zstd_oversized")
+    index = cscb.parse_index(data)
+    assert [chunk.block_count for chunk in index.chunks] == [1] * len(blocks)
+    monkeypatch.setattr(cscb, "MAX_CHUNK_BYTES", 100)
+
+    for entry in blocks:
+        payload = cscb.read_block(data, block_file(entry))
+        assert hashlib.sha256(payload).hexdigest() == entry["payload_sha256"]
+
+
+def test_a_chunk_that_declares_one_block_must_be_that_block():
+    data, blocks = load("zstd")
+    index = cscb.parse_index(data)
+    chunks = tuple(dataclasses.replace(chunk, block_count=1) for chunk in index.chunks)
+    forged = dataclasses.replace(index, chunks=chunks)
+
+    with pytest.raises(BlockFormatError, match="declares one block"):
+        cscb.lookup_block(forged, block_file(blocks[0]))
+
+
+def test_a_block_that_is_its_whole_chunk_is_not_copied_and_is_still_checked():
+    data, blocks = load("zstd_oversized")
+    index = cscb.parse_index(data)
+    record, chunk = cscb.lookup_block(index, block_file(blocks[0]))
+    start = chunk.compressed_payload_offset
+    payload = cscb.decode_chunk(
+        data[start : start + chunk.compressed_length], index.header.codec, chunk
+    )
+    assert isinstance(payload, bytes)
+
+    assert cscb.extract_blocks(payload, chunk, [record])[0] is payload
+    damaged = dataclasses.replace(record, payload_crc32=record.payload_crc32 ^ 1)
+    with pytest.raises(BlockFormatError, match="CSCB block CRC mismatch"):
+        cscb.extract_blocks(payload, chunk, [damaged])
+
+
+def test_a_block_that_does_not_start_its_one_block_chunk_is_refused():
+    data, blocks = load("zstd_oversized")
+    index = cscb.parse_index(data)
+    position = index.blocks_by_height[blocks[0]["height"]]
+    moved = dataclasses.replace(index.blocks[position], chunk_relative_offset=1)
+    records = index.blocks[:position] + (moved,) + index.blocks[position + 1 :]
+    forged = dataclasses.replace(index, blocks=records)
+
+    with pytest.raises(BlockFormatError, match="declares one block"):
+        cscb.lookup_block(forged, block_file(blocks[0]))
+
+
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [(0, None), (1, "longer than the declared"), (-1, "CSCB chunk length mismatch")],
+    ids=["exact", "too long", "too short"],
+)
+def test_a_gzip_chunk_is_read_in_pieces_to_its_declared_length(monkeypatch, extra, error):
+    payload = random.Random(2).randbytes(4096)
+    chunk = one_block_chunk(payload)
+    frame = gzip.compress(payload + b"x" if extra > 0 else payload[: len(payload) + extra])
+    monkeypatch.setattr(cscb, "_READ_PIECE", 1000)
+
+    if error is None:
+        assert cscb.decode_chunk(frame, api_pb2.GZIP, chunk) == payload
+    else:
+        with pytest.raises(BlockFormatError, match=error):
+            cscb.decode_chunk(frame, api_pb2.GZIP, chunk)

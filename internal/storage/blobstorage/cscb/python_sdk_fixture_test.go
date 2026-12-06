@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -46,10 +45,20 @@ const (
 
 type (
 	pythonSDKFixture struct {
-		File        string                  `json:"file"`
-		Codec       string                  `json:"codec"`
-		ChunkBlocks uint64                  `json:"chunk_blocks"`
-		Blocks      []pythonSDKFixtureBlock `json:"blocks"`
+		File                      string                  `json:"file"`
+		Codec                     string                  `json:"codec"`
+		ChunkBlocks               uint64                  `json:"chunk_blocks"`
+		MaxChunkUncompressedBytes uint64                  `json:"max_chunk_uncompressed_bytes,omitempty"`
+		Blocks                    []pythonSDKFixtureBlock `json:"blocks"`
+	}
+
+	pythonSDKFixtureCase struct {
+		name  string
+		codec api.Compression
+		// maxChunkUncompressedBytes, when set, is smaller than every block, so
+		// each block is written the way an oversized block is: as a chunk of
+		// its own.
+		maxChunkUncompressedBytes uint64
 	}
 
 	// pythonSDKFixtureBlock is what the server reports about one block (the
@@ -68,11 +77,20 @@ type (
 )
 
 func TestPythonSDKFixtures(t *testing.T) {
-	for _, codec := range []api.Compression{api.Compression_GZIP, api.Compression_ZSTD} {
-		t.Run(codec.String(), func(t *testing.T) {
+	for _, fixture := range []pythonSDKFixtureCase{
+		{name: "cscb_gzip", codec: api.Compression_GZIP},
+		{name: "cscb_zstd", codec: api.Compression_ZSTD},
+		{name: "cscb_zstd_oversized", codec: api.Compression_ZSTD, maxChunkUncompressedBytes: 100},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
 			require := testutil.Require(t)
 			blocks := pythonSDKFixtureBlocks()
-			name := "cscb_" + strings.ToLower(codec.String())
+			name := fixture.name
+			codec := fixture.codec
+			var maxChunkUncompressedBytes *uint64
+			if fixture.maxChunkUncompressedBytes != 0 {
+				maxChunkUncompressedBytes = &fixture.maxChunkUncompressedBytes
+			}
 			binPath := filepath.Join(pythonSDKFixtureDir, name+".bin")
 			manifestPath := filepath.Join(pythonSDKFixtureDir, name+".json")
 
@@ -90,15 +108,16 @@ func TestPythonSDKFixtures(t *testing.T) {
 				}
 			}
 			object, err := Encode(context.Background(), EncodeConfig{
-				Blockchain:             blocks[0].GetBlockchain(),
-				Network:                blocks[0].GetNetwork(),
-				Codec:                  codec,
-				CodecLevel:             3,
-				MaxBlocks:              1000,
-				CompressionChunkBlocks: pythonSDKFixtureChunkBlocks,
-				MaxCompressedBytes:     1024 * 1024,
-				MaxUncompressedBytes:   1024 * 1024,
-				ShardSize:              10000,
+				Blockchain:                blocks[0].GetBlockchain(),
+				Network:                   blocks[0].GetNetwork(),
+				Codec:                     codec,
+				CodecLevel:                3,
+				MaxBlocks:                 1000,
+				CompressionChunkBlocks:    pythonSDKFixtureChunkBlocks,
+				MaxCompressedBytes:        1024 * 1024,
+				MaxUncompressedBytes:      1024 * 1024,
+				ShardSize:                 10000,
+				MaxChunkUncompressedBytes: maxChunkUncompressedBytes,
 			}, payloads)
 			require.NoError(err)
 			defer object.Close()
@@ -107,9 +126,10 @@ func TestPythonSDKFixtures(t *testing.T) {
 
 			if *updatePythonSDKFixtures {
 				manifest := pythonSDKFixture{
-					File:        name + ".bin",
-					Codec:       codec.String(),
-					ChunkBlocks: pythonSDKFixtureChunkBlocks,
+					File:                      name + ".bin",
+					Codec:                     codec.String(),
+					ChunkBlocks:               pythonSDKFixtureChunkBlocks,
+					MaxChunkUncompressedBytes: fixture.maxChunkUncompressedBytes,
 				}
 				for i, placement := range object.Placements {
 					metadata := blocks[i].GetMetadata()
@@ -140,11 +160,19 @@ func TestPythonSDKFixtures(t *testing.T) {
 			var manifest pythonSDKFixture
 			require.NoError(json.Unmarshal(manifestJSON, &manifest))
 			require.Equal(codec.String(), manifest.Codec)
+			require.Equal(fixture.maxChunkUncompressedBytes, manifest.MaxChunkUncompressedBytes)
 			require.Len(manifest.Blocks, len(blocks))
 
 			// The Go reader accepts the committed file and returns the blocks.
 			index, err := ParseIndex(committed)
 			require.NoError(err)
+			if fixture.maxChunkUncompressedBytes != 0 {
+				require.Len(index.Chunks, len(blocks))
+				for _, chunk := range index.Chunks {
+					require.Equal(uint32(1), chunk.BlockCount)
+					require.Greater(chunk.UncompressedLength, fixture.maxChunkUncompressedBytes)
+				}
+			}
 			for i, want := range manifest.Blocks {
 				block, chunk, err := index.LookupBlock(&api.BlockMetadata{
 					Tag:                want.Tag,

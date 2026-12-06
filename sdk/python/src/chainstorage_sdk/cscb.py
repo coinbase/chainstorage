@@ -45,12 +45,15 @@ _FORMAT_VERSION = 1
 _SCOPE_CHUNK = 2
 _CODECS = {1: api_pb2.GZIP, 2: api_pb2.ZSTD}
 
-# No chunk the server writes is larger than this. A file that declares a
-# larger one is refused before any memory is set aside for it.
+# The largest chunk of several blocks that is read. The server's chunks stay
+# far below it under its usual settings. A file that declares a larger one is
+# refused before any memory is set aside for it.
 MAX_CHUNK_BYTES = 2**30
 
-# A single-block object can hold a larger block than any chunk (a Zcash block
-# of 1.3 GiB exists), but not one protobuf could not parse.
+# The server never splits a block: one too large for a shared chunk gets a
+# chunk to itself. So a chunk of one block, like a single-block object, may be
+# as large as a block (a Zcash block of 1.3 GiB exists), but no larger than
+# protobuf can parse.
 MAX_BLOCK_BYTES = 2**31 - 1
 
 # The largest window a zstd frame may declare. libzstd refuses larger frames
@@ -276,6 +279,15 @@ def lookup_block(index: Index, block_file: api_pb2.BlockFile) -> tuple[BlockReco
             f"CSCB block height {height} outside chunk range "
             f"[{chunk.start_height}, {chunk.end_height})"
         )
+    # A chunk of one block is allowed the size of a block, so its length has to
+    # be the block's, which the server vouched for above.
+    if chunk.block_count == 1 and (
+        block.chunk_relative_offset != 0 or block.payload_length != chunk.uncompressed_length
+    ):
+        raise BlockFormatError(
+            f"CSCB chunk {chunk.index} declares one block, but the block at height {height} "
+            f"is not the whole of it"
+        )
     return block, chunk
 
 
@@ -283,12 +295,15 @@ def decode_chunk(frame: bytes, codec: int, chunk: ChunkRecord) -> bytes | bytear
     """Decompresses one chunk and checks its length and CRC.
 
     No more than the chunk's declared length is ever decompressed, so a
-    damaged or hostile frame cannot exhaust memory.
+    damaged or hostile frame cannot exhaust memory. The declared length may be
+    up to ``MAX_BLOCK_BYTES`` for a chunk of one block, and up to
+    ``MAX_CHUNK_BYTES`` for any other.
     """
-    if chunk.uncompressed_length > MAX_CHUNK_BYTES:
+    allowed = MAX_BLOCK_BYTES if chunk.block_count == 1 else MAX_CHUNK_BYTES
+    if chunk.uncompressed_length > allowed:
         raise BlockFormatError(
             f"CSCB chunk declares {chunk.uncompressed_length} bytes, "
-            f"more than the {MAX_CHUNK_BYTES} allowed"
+            f"more than the {allowed} allowed"
         )
     payload = decompress(frame, codec, max_size=chunk.uncompressed_length)
     if len(payload) != chunk.uncompressed_length:
@@ -303,7 +318,11 @@ def decode_chunk(frame: bytes, codec: int, chunk: ChunkRecord) -> bytes | bytear
 def extract_blocks(
     chunk_payload: bytes | bytearray, chunk: ChunkRecord, blocks: Sequence[BlockRecord]
 ) -> list[bytes]:
-    """Cuts the given blocks out of a decompressed chunk and checks each CRC."""
+    """Cuts the given blocks out of a decompressed chunk and checks each CRC.
+
+    A block that spans a whole ``bytes`` chunk is returned as is; from a
+    ``bytearray`` chunk (gzip) every block is copied.
+    """
     view = memoryview(chunk_payload)
     payloads = []
     for block in blocks:
@@ -318,7 +337,15 @@ def extract_blocks(
                 f"CSCB block payload exceeds chunk bounds: "
                 f"end={end} chunk_length={chunk.uncompressed_length}"
             )
-        payload = bytes(view[block.chunk_relative_offset : end])
+        if (
+            isinstance(chunk_payload, bytes)
+            and block.chunk_relative_offset == 0
+            and block.payload_length == len(chunk_payload)
+        ):
+            # The block is the whole chunk: a copy would hold a large block twice.
+            payload = chunk_payload
+        else:
+            payload = bytes(view[block.chunk_relative_offset : end])
         if _crc32(payload) != block.payload_crc32:
             raise BlockFormatError(f"CSCB block CRC mismatch at height {block.height}")
         payloads.append(payload)
@@ -437,8 +464,9 @@ _DATA_AFTER_FRAME = "failed to decompress block data: more data follows its zstd
 def _read(reader: io.BufferedIOBase, max_size: int | None) -> bytes | bytearray:
     """Reads everything a gzip stream has.
 
-    With ``max_size``, the output goes into one buffer of that size, so a
-    large chunk is held once, and ``_TooLong`` is raised if there is more.
+    With ``max_size``, the output goes into one buffer of that size, piece by
+    piece, so a large chunk is held once, and ``_TooLong`` is raised if there
+    is more.
     """
     if max_size is None:
         return reader.read()
@@ -446,7 +474,9 @@ def _read(reader: io.BufferedIOBase, max_size: int | None) -> bytes | bytearray:
     view = memoryview(buffer)
     filled = 0
     while filled < max_size:
-        count = reader.readinto(view[filled:])
+        # A gzip stream reads into a buffer of its own and copies from it, so
+        # each read asks for one piece.
+        count = reader.readinto(view[filled : filled + _READ_PIECE])
         if not count:
             # Shorter than declared: the caller reports the length mismatch.
             return bytes(view[:filled])

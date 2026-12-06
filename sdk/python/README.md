@@ -124,7 +124,8 @@ with Client(config) as client:
   `ResponseTooLargeError`, and nothing more is tried. Things to know:
   - A limit below 64 KiB refuses every consolidated file.
   - It limits what is fetched, not the decompressed size. That is limited to
-    1 GiB for a chunk and 2 GiB for a single-block object; reading a block of
+    1 GiB for a chunk of several blocks and 2 GiB for a block stored alone,
+    as a single-block object or as a chunk of one block; reading a block of
     that size takes more than twice its size in memory.
   - A block whose index and chunk the client still holds needs no request,
     and is returned whatever the limit.

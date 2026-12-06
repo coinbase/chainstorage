@@ -34,7 +34,8 @@ A caller can limit a download in two ways:
   past the limit at most, one per piece, and a body the store sends in
   chunks of its own less than one piece past it. It limits what is fetched,
   not the decompressed size, which is limited to ``cscb.MAX_CHUNK_BYTES`` for
-  a chunk and to ``cscb.MAX_BLOCK_BYTES`` for a single-block object. A block
+  a chunk of several blocks and to ``cscb.MAX_BLOCK_BYTES`` for a block stored
+  alone, as a single-block object or as a chunk of one block. A block
   whose index and
   chunk are still in the cache needs no request, and is returned. The body of
   a refusal is read within the limit as well: under a limit of less than
