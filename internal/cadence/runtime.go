@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net"
+	"sync"
 	"time"
 
 	filterpb "go.temporal.io/api/filter/v1"
@@ -46,10 +47,17 @@ type (
 		ListOpenWorkflows(ctx context.Context, namespace string, maxPageSize int32, workflowType string) (*workflowservice.ListOpenWorkflowExecutionsResponse, error)
 	}
 
+	// WorkerFatalErrorHandler is told that the worker of a task list hit a
+	// fatal error and has been stopped: its activities got the stop timeout to
+	// unwind, and nothing polls the task list any more. The process keeps
+	// running unless the handler ends it. The handler must not block.
+	WorkerFatalErrorHandler func(taskList string, err error)
+
 	RuntimeParams struct {
 		fx.In
 		fxparams.Params
-		TestEnv *TestEnv `optional:"true"`
+		TestEnv            *TestEnv                `optional:"true"`
+		OnWorkerFatalError WorkerFatalErrorHandler `optional:"true"`
 	}
 
 	runtimeImpl struct {
@@ -58,6 +66,10 @@ type (
 		workflowClient  client.Client
 		namespaceClient client.NamespaceClient
 		workers         []worker.Worker
+		// stopWorker[i] stops workers[i] once. A fatal error and the shutdown
+		// can both ask for it; the later caller waits for the stop in flight,
+		// because the SDK's Stop is not safe to call concurrently.
+		stopWorker []func()
 	}
 
 	listOpenWorkflowsFn func(ctx context.Context, request *workflowservice.ListOpenWorkflowExecutionsRequest) (*workflowservice.ListOpenWorkflowExecutionsResponse, error)
@@ -97,12 +109,17 @@ func NewRuntime(params RuntimeParams) (Runtime, error) {
 	}
 
 	workers := make([]worker.Worker, len(params.Config.Workflows.Workers))
+	stopWorker := make([]func(), len(workers))
 	for i, workerConfig := range params.Config.Workflows.Workers {
-		workers[i] = worker.New(
+		var w worker.Worker
+		stop := sync.OnceFunc(func() { w.Stop() })
+		w = worker.New(
 			workflowClient,
 			workerConfig.TaskList,
-			newWorkerOptions(workerConfig),
+			newWorkerOptions(workerConfig, logger, stop, params.OnWorkerFatalError),
 		)
+		workers[i] = w
+		stopWorker[i] = stop
 	}
 
 	runtime := &runtimeImpl{
@@ -111,6 +128,7 @@ func NewRuntime(params RuntimeParams) (Runtime, error) {
 		workflowClient:  workflowClient,
 		namespaceClient: namespaceClient,
 		workers:         workers,
+		stopWorker:      stopWorker,
 	}
 
 	return runtime, nil
@@ -174,13 +192,35 @@ func newConnectionOptions(cadenceConfig config.CadenceConfig, env config.Env) (c
 // this is more grace for all of them, not less.
 const workerStopTimeout = 10 * time.Second
 
-func newWorkerOptions(workerConfig config.WorkerConfig) worker.Options {
+func newWorkerOptions(
+	workerConfig config.WorkerConfig,
+	logger *zap.Logger,
+	stop func(),
+	onFatalError WorkerFatalErrorHandler,
+) worker.Options {
+	taskList := workerConfig.TaskList
 	options := worker.Options{
 		// Enable this option to allow worker to process sessions. Defaults to false.
 		EnableSessionWorker: true,
 		// If set defines maximum amount of time that workflow task will be allowed to run. Defaults to 1 sec.
 		DeadlockDetectionTimeout: 2 * time.Second,
 		WorkerStopTimeout:        workerStopTimeout,
+		OnFatalError: func(err error) {
+			logger.Error(
+				"worker is stopping after a fatal error",
+				zap.String("task_list", taskList),
+				zap.Error(err),
+			)
+			// The SDK stops the worker right after this callback returns, but
+			// gives no signal when that stop is done. Stopping here first makes
+			// the handler run only after the stop timeout has been spent on the
+			// in-flight activities; a handler that ends the process earlier
+			// would kill them before they release what they hold.
+			stop()
+			if onFatalError != nil {
+				onFatalError(taskList, err)
+			}
+		},
 	}
 	if workerConfig.MaxConcurrentActivityExecutionSize > 0 {
 		options.MaxConcurrentActivityExecutionSize = workerConfig.MaxConcurrentActivityExecutionSize
@@ -341,7 +381,7 @@ func (r *runtimeImpl) startWorkers() error {
 
 func (r *runtimeImpl) stopWorkers() {
 	r.logger.Info("stopping workers")
-	for _, w := range r.workers {
-		w.Stop()
+	for _, stop := range r.stopWorker {
+		stop()
 	}
 }

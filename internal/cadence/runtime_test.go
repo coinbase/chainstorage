@@ -3,13 +3,17 @@ package cadence
 import (
 	"context"
 	"crypto/tls"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.uber.org/zap"
 
 	"github.com/coinbase/chainstorage/internal/config"
 	"github.com/coinbase/chainstorage/internal/storage/retirement"
@@ -115,7 +119,7 @@ func TestNewConnectionOptionsRejectsInvalidCA(t *testing.T) {
 func TestNewWorkerOptionsPreservesDefaultActivityConcurrency(t *testing.T) {
 	require := require.New(t)
 
-	options := newWorkerOptions(config.WorkerConfig{TaskList: "default"})
+	options := newWorkerOptions(config.WorkerConfig{TaskList: "default"}, zap.NewNop(), func() {}, nil)
 
 	require.True(options.EnableSessionWorker)
 	require.Equal(2*time.Second, options.DeadlockDetectionTimeout)
@@ -129,12 +133,93 @@ func TestNewWorkerOptionsAppliesActivityConcurrencyLimit(t *testing.T) {
 	options := newWorkerOptions(config.WorkerConfig{
 		TaskList:                           "batch_consolidator",
 		MaxConcurrentActivityExecutionSize: 1,
-	})
+	}, zap.NewNop(), func() {}, nil)
 
 	require.True(options.EnableSessionWorker)
 	require.Equal(2*time.Second, options.DeadlockDetectionTimeout)
 	require.Equal(workerStopTimeout, options.WorkerStopTimeout)
 	require.Equal(1, options.MaxConcurrentActivityExecutionSize)
+}
+
+func TestNewWorkerOptionsStopsWorkerBeforeReportingFatalError(t *testing.T) {
+	require := require.New(t)
+
+	fatalErr := serviceerror.NewNamespaceNotFound("chainstorage-test")
+	var calls []string
+	var gotTaskList string
+	var gotErr error
+	options := newWorkerOptions(
+		config.WorkerConfig{TaskList: "single_block_retention"},
+		zap.NewNop(),
+		func() { calls = append(calls, "stop") },
+		func(taskList string, err error) {
+			calls = append(calls, "handler")
+			gotTaskList = taskList
+			gotErr = err
+		},
+	)
+
+	require.NotNil(options.OnFatalError)
+	options.OnFatalError(fatalErr)
+
+	require.Equal([]string{"stop", "handler"}, calls)
+	require.Equal("single_block_retention", gotTaskList)
+	require.Equal(fatalErr, gotErr)
+}
+
+func TestNewWorkerOptionsStopsWorkerOnFatalErrorWithoutHandler(t *testing.T) {
+	stopped := false
+	options := newWorkerOptions(
+		config.WorkerConfig{TaskList: "default"},
+		zap.NewNop(),
+		func() { stopped = true },
+		nil,
+	)
+
+	options.OnFatalError(serviceerror.NewNamespaceNotFound("chainstorage-test"))
+
+	require.True(t, stopped)
+}
+
+func TestStopWorkersJoinsStopInFlightAfterFatalError(t *testing.T) {
+	require := require.New(t)
+
+	var stops atomic.Int32
+	stopping := make(chan struct{})
+	release := make(chan struct{})
+	stop := sync.OnceFunc(func() {
+		stops.Add(1)
+		close(stopping)
+		<-release
+	})
+	r := &runtimeImpl{
+		logger:     zap.NewNop(),
+		stopWorker: []func(){stop},
+	}
+	options := newWorkerOptions(config.WorkerConfig{TaskList: "default"}, zap.NewNop(), stop, nil)
+
+	go options.OnFatalError(serviceerror.NewNamespaceNotFound("chainstorage-test"))
+	<-stopping
+
+	stopped := make(chan struct{})
+	go func() {
+		r.stopWorkers()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		t.Fatal("stopWorkers returned while the worker was still stopping after a fatal error")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopWorkers did not return after the fatal stop finished")
+	}
+	require.Equal(int32(1), stops.Load())
 }
 
 // TestWorkerStopTimeoutCoversRetirementClaimCleanup pins the ordering the
