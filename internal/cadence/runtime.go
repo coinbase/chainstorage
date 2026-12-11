@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net"
+	"sync"
 	"time"
 
 	filterpb "go.temporal.io/api/filter/v1"
@@ -46,10 +47,17 @@ type (
 		ListOpenWorkflows(ctx context.Context, namespace string, maxPageSize int32, workflowType string) (*workflowservice.ListOpenWorkflowExecutionsResponse, error)
 	}
 
+	// WorkerFatalErrorHandler is told that the worker of a task list hit a
+	// fatal error and has been stopped: its activities got the stop timeout to
+	// unwind, and nothing polls the task list any more. The process keeps
+	// running unless the handler ends it. The handler must not block.
+	WorkerFatalErrorHandler func(taskList string, err error)
+
 	RuntimeParams struct {
 		fx.In
 		fxparams.Params
-		TestEnv *TestEnv `optional:"true"`
+		TestEnv            *TestEnv                `optional:"true"`
+		OnWorkerFatalError WorkerFatalErrorHandler `optional:"true"`
 	}
 
 	runtimeImpl struct {
@@ -58,6 +66,7 @@ type (
 		workflowClient  client.Client
 		namespaceClient client.NamespaceClient
 		workers         []worker.Worker
+		fatalStops      *sync.WaitGroup
 	}
 
 	listOpenWorkflowsFn func(ctx context.Context, request *workflowservice.ListOpenWorkflowExecutionsRequest) (*workflowservice.ListOpenWorkflowExecutionsResponse, error)
@@ -96,13 +105,21 @@ func NewRuntime(params RuntimeParams) (Runtime, error) {
 		return nil, xerrors.Errorf("failed to create workflow client: %w", err)
 	}
 
+	fatalStops := &sync.WaitGroup{}
 	workers := make([]worker.Worker, len(params.Config.Workflows.Workers))
 	for i, workerConfig := range params.Config.Workflows.Workers {
-		workers[i] = worker.New(
+		var w worker.Worker
+		w = worker.New(
 			workflowClient,
 			workerConfig.TaskList,
-			newWorkerOptions(workerConfig),
+			newWorkerOptions(
+				workerConfig,
+				logger,
+				trackStop(fatalStops, func() { w.Stop() }),
+				params.OnWorkerFatalError,
+			),
 		)
+		workers[i] = w
 	}
 
 	runtime := &runtimeImpl{
@@ -111,6 +128,7 @@ func NewRuntime(params RuntimeParams) (Runtime, error) {
 		workflowClient:  workflowClient,
 		namespaceClient: namespaceClient,
 		workers:         workers,
+		fatalStops:      fatalStops,
 	}
 
 	return runtime, nil
@@ -174,13 +192,43 @@ func newConnectionOptions(cadenceConfig config.CadenceConfig, env config.Env) (c
 // this is more grace for all of them, not less.
 const workerStopTimeout = 10 * time.Second
 
-func newWorkerOptions(workerConfig config.WorkerConfig) worker.Options {
+func trackStop(stops *sync.WaitGroup, stop func()) func() {
+	return func() {
+		stops.Add(1)
+		defer stops.Done()
+		stop()
+	}
+}
+
+func newWorkerOptions(
+	workerConfig config.WorkerConfig,
+	logger *zap.Logger,
+	stop func(),
+	onFatalError WorkerFatalErrorHandler,
+) worker.Options {
+	taskList := workerConfig.TaskList
 	options := worker.Options{
 		// Enable this option to allow worker to process sessions. Defaults to false.
 		EnableSessionWorker: true,
 		// If set defines maximum amount of time that workflow task will be allowed to run. Defaults to 1 sec.
 		DeadlockDetectionTimeout: 2 * time.Second,
 		WorkerStopTimeout:        workerStopTimeout,
+		OnFatalError: func(err error) {
+			logger.Error(
+				"worker is stopping after a fatal error",
+				zap.String("task_list", taskList),
+				zap.Error(err),
+			)
+			// The SDK stops the worker right after this callback returns, but
+			// gives no signal when that stop is done. Stopping here first makes
+			// the handler run only after the stop timeout has been spent on the
+			// in-flight activities; a handler that ends the process earlier
+			// would kill them before they release what they hold.
+			stop()
+			if onFatalError != nil {
+				onFatalError(taskList, err)
+			}
+		},
 	}
 	if workerConfig.MaxConcurrentActivityExecutionSize > 0 {
 		options.MaxConcurrentActivityExecutionSize = workerConfig.MaxConcurrentActivityExecutionSize
@@ -344,4 +392,7 @@ func (r *runtimeImpl) stopWorkers() {
 	for _, w := range r.workers {
 		w.Stop()
 	}
+	// Stop returns at once for a worker that is already stopping itself after
+	// a fatal error, so that stop is waited for here.
+	r.fatalStops.Wait()
 }
