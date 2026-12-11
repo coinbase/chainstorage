@@ -5,9 +5,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net"
+	"sync"
 	"time"
 
+	filterpb "go.temporal.io/api/filter/v1"
 	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -41,13 +44,20 @@ type (
 		TerminateWorkflow(ctx context.Context, workflowID string, runID string, reason string) error
 		OnStart(ctx context.Context) error
 		OnStop(ctx context.Context) error
-		ListOpenWorkflows(ctx context.Context, namespace string, maxPageSize int32) (*workflowservice.ListOpenWorkflowExecutionsResponse, error)
+		ListOpenWorkflows(ctx context.Context, namespace string, maxPageSize int32, workflowType string) (*workflowservice.ListOpenWorkflowExecutionsResponse, error)
 	}
+
+	// WorkerFatalErrorHandler is told that the worker of a task list hit a
+	// fatal error and has been stopped: its activities got the stop timeout to
+	// unwind, and nothing polls the task list any more. The process keeps
+	// running unless the handler ends it. The handler must not block.
+	WorkerFatalErrorHandler func(taskList string, err error)
 
 	RuntimeParams struct {
 		fx.In
 		fxparams.Params
-		TestEnv *TestEnv `optional:"true"`
+		TestEnv            *TestEnv                `optional:"true"`
+		OnWorkerFatalError WorkerFatalErrorHandler `optional:"true"`
 	}
 
 	runtimeImpl struct {
@@ -56,7 +66,13 @@ type (
 		workflowClient  client.Client
 		namespaceClient client.NamespaceClient
 		workers         []worker.Worker
+		// stopWorker[i] stops workers[i] once. A fatal error and the shutdown
+		// can both ask for it; the later caller waits for the stop in flight,
+		// because the SDK's Stop is not safe to call concurrently.
+		stopWorker []func()
 	}
+
+	listOpenWorkflowsFn func(ctx context.Context, request *workflowservice.ListOpenWorkflowExecutionsRequest) (*workflowservice.ListOpenWorkflowExecutionsResponse, error)
 )
 
 func NewRuntime(params RuntimeParams) (Runtime, error) {
@@ -69,35 +85,9 @@ func NewRuntime(params RuntimeParams) (Runtime, error) {
 	runtimeLogger := logur.LoggerToKV(zapadapter.New(logger))
 
 	address := params.Config.Cadence.Address
-	tlsConfig := params.Config.Cadence.TLSConfig
-	connectionOptions := client.ConnectionOptions{}
-	if tlsConfig.Enabled && params.Config.Env() != config.EnvLocal {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, xerrors.Errorf("failed to parse address (%v): %w", address, err)
-		}
-
-		connectionOptions.TLS = &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			ServerName:         host,
-			InsecureSkipVerify: !tlsConfig.ValidateHostname,
-		}
-
-		if tlsConfig.CertificateAuthority != "" {
-			caCertPool := x509.NewCertPool()
-			if !caCertPool.AppendCertsFromPEM([]byte(tlsConfig.CertificateAuthority)) {
-				return nil, xerrors.Errorf("failed to parse CA certificate: %v", tlsConfig.CertificateAuthority)
-			}
-			connectionOptions.TLS.RootCAs = caCertPool
-		}
-
-		if tlsConfig.ClientCertificate != "" && tlsConfig.ClientPrivateKey != "" {
-			clientCert, err := tls.X509KeyPair([]byte(tlsConfig.ClientCertificate), []byte(tlsConfig.ClientPrivateKey))
-			if err != nil {
-				return nil, xerrors.Errorf("failed to parse client certificate or key (%v): %w", tlsConfig.ClientCertificate, err)
-			}
-			connectionOptions.TLS.Certificates = []tls.Certificate{clientCert}
-		}
+	connectionOptions, err := newConnectionOptions(params.Config.Cadence, params.Config.Env())
+	if err != nil {
+		return nil, err
 	}
 
 	options := client.Options{
@@ -119,17 +109,17 @@ func NewRuntime(params RuntimeParams) (Runtime, error) {
 	}
 
 	workers := make([]worker.Worker, len(params.Config.Workflows.Workers))
+	stopWorker := make([]func(), len(workers))
 	for i, workerConfig := range params.Config.Workflows.Workers {
-		workers[i] = worker.New(
+		var w worker.Worker
+		stop := sync.OnceFunc(func() { w.Stop() })
+		w = worker.New(
 			workflowClient,
 			workerConfig.TaskList,
-			worker.Options{
-				// Enable this option to allow worker to process sessions. Defaults to false.
-				EnableSessionWorker: true,
-				// If set defines maximum amount of time that workflow task will be allowed to run. Defaults to 1 sec.
-				DeadlockDetectionTimeout: 2 * time.Second,
-			},
+			newWorkerOptions(workerConfig, logger, stop, params.OnWorkerFatalError),
 		)
+		workers[i] = w
+		stopWorker[i] = stop
 	}
 
 	runtime := &runtimeImpl{
@@ -138,21 +128,144 @@ func NewRuntime(params RuntimeParams) (Runtime, error) {
 		workflowClient:  workflowClient,
 		namespaceClient: namespaceClient,
 		workers:         workers,
+		stopWorker:      stopWorker,
 	}
 
 	return runtime, nil
 
 }
 
-func (r *runtimeImpl) ListOpenWorkflows(ctx context.Context, namespace string, maxPageSize int32) (*workflowservice.ListOpenWorkflowExecutionsResponse, error) {
-	openWorkflows, err := r.workflowClient.ListOpenWorkflow(ctx, &workflowservice.ListOpenWorkflowExecutionsRequest{
-		Namespace:       namespace,
-		MaximumPageSize: maxPageSize,
-	})
-	if err != nil {
-		return nil, xerrors.Errorf("failed to get open workflows: %w", err)
+func newConnectionOptions(cadenceConfig config.CadenceConfig, env config.Env) (client.ConnectionOptions, error) {
+	connectionOptions := client.ConnectionOptions{}
+	if cadenceConfig.KeepAliveTime > 0 {
+		connectionOptions.KeepAliveTime = cadenceConfig.KeepAliveTime
 	}
-	return openWorkflows, nil
+	if cadenceConfig.KeepAliveTimeout > 0 {
+		connectionOptions.KeepAliveTimeout = cadenceConfig.KeepAliveTimeout
+	}
+
+	tlsConfig := cadenceConfig.TLSConfig
+	if tlsConfig.Enabled && env != config.EnvLocal {
+		host, _, err := net.SplitHostPort(cadenceConfig.Address)
+		if err != nil {
+			return client.ConnectionOptions{}, xerrors.Errorf("failed to parse address (%v): %w", cadenceConfig.Address, err)
+		}
+
+		connectionOptions.TLS = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			ServerName:         host,
+			InsecureSkipVerify: !tlsConfig.ValidateHostname,
+		}
+
+		if tlsConfig.CertificateAuthority != "" {
+			caCertPool := x509.NewCertPool()
+			if !caCertPool.AppendCertsFromPEM([]byte(tlsConfig.CertificateAuthority)) {
+				return client.ConnectionOptions{}, xerrors.Errorf("failed to parse CA certificate: %v", tlsConfig.CertificateAuthority)
+			}
+			connectionOptions.TLS.RootCAs = caCertPool
+		}
+
+		if tlsConfig.ClientCertificate != "" && tlsConfig.ClientPrivateKey != "" {
+			clientCert, err := tls.X509KeyPair([]byte(tlsConfig.ClientCertificate), []byte(tlsConfig.ClientPrivateKey))
+			if err != nil {
+				return client.ConnectionOptions{}, xerrors.Errorf("failed to parse client certificate or key (%v): %w", tlsConfig.ClientCertificate, err)
+			}
+			connectionOptions.TLS.Certificates = []tls.Certificate{clientCert}
+		}
+	}
+
+	return connectionOptions, nil
+}
+
+// workerStopTimeout is how long worker.Stop waits for running activities to
+// observe the worker-stop channel and unwind. The retention activity uses it
+// to release its row claims (INF-1603); the claim cleanup — an outcome write
+// then the release, each on its own retirement.RetirementClaimCleanupTimeout —
+// is bounded in total by retirement.RetirementClaimCleanupBudget, which must
+// stay below this value (pinned by
+// TestWorkerStopTimeoutCoversRetirementClaimCleanup). It must in
+// turn stay inside fx's stop timeout (15s default) and the pod's termination
+// grace period (30s default) or the process is killed mid-release, which is
+// the exact failure the wait exists to prevent. The SDK cancels every
+// activity's context only after this wait, so before it was set (default
+// 0s) in-flight activities were canceled the instant the worker stopped;
+// this is more grace for all of them, not less.
+const workerStopTimeout = 10 * time.Second
+
+func newWorkerOptions(
+	workerConfig config.WorkerConfig,
+	logger *zap.Logger,
+	stop func(),
+	onFatalError WorkerFatalErrorHandler,
+) worker.Options {
+	taskList := workerConfig.TaskList
+	options := worker.Options{
+		// Enable this option to allow worker to process sessions. Defaults to false.
+		EnableSessionWorker: true,
+		// If set defines maximum amount of time that workflow task will be allowed to run. Defaults to 1 sec.
+		DeadlockDetectionTimeout: 2 * time.Second,
+		WorkerStopTimeout:        workerStopTimeout,
+		OnFatalError: func(err error) {
+			logger.Error(
+				"worker is stopping after a fatal error",
+				zap.String("task_list", taskList),
+				zap.Error(err),
+			)
+			// The SDK stops the worker right after this callback returns, but
+			// gives no signal when that stop is done. Stopping here first makes
+			// the handler run only after the stop timeout has been spent on the
+			// in-flight activities; a handler that ends the process earlier
+			// would kill them before they release what they hold.
+			stop()
+			if onFatalError != nil {
+				onFatalError(taskList, err)
+			}
+		},
+	}
+	if workerConfig.MaxConcurrentActivityExecutionSize > 0 {
+		options.MaxConcurrentActivityExecutionSize = workerConfig.MaxConcurrentActivityExecutionSize
+	}
+
+	return options
+}
+
+func (r *runtimeImpl) ListOpenWorkflows(ctx context.Context, namespace string, maxPageSize int32, workflowType string) (*workflowservice.ListOpenWorkflowExecutionsResponse, error) {
+	return listOpenWorkflowExecutions(ctx, namespace, maxPageSize, workflowType, r.workflowClient.ListOpenWorkflow)
+}
+
+func listOpenWorkflowExecutions(
+	ctx context.Context,
+	namespace string,
+	maxPageSize int32,
+	workflowType string,
+	listFn listOpenWorkflowsFn,
+) (*workflowservice.ListOpenWorkflowExecutionsResponse, error) {
+	var executions []*workflowpb.WorkflowExecutionInfo
+	var nextPageToken []byte
+	for {
+		request := &workflowservice.ListOpenWorkflowExecutionsRequest{
+			Namespace:       namespace,
+			MaximumPageSize: maxPageSize,
+			NextPageToken:   nextPageToken,
+		}
+		if workflowType != "" {
+			request.Filters = &workflowservice.ListOpenWorkflowExecutionsRequest_TypeFilter{
+				TypeFilter: &filterpb.WorkflowTypeFilter{Name: workflowType},
+			}
+		}
+
+		openWorkflows, err := listFn(ctx, request)
+		if err != nil {
+			return nil, xerrors.Errorf("failed to get open workflows: %w", err)
+		}
+		if openWorkflows != nil {
+			executions = append(executions, openWorkflows.Executions...)
+			nextPageToken = openWorkflows.GetNextPageToken()
+		}
+		if len(nextPageToken) == 0 {
+			return &workflowservice.ListOpenWorkflowExecutionsResponse{Executions: executions}, nil
+		}
+	}
 }
 
 func (r *runtimeImpl) RegisterWorkflow(w any, options workflow.RegisterOptions) {
@@ -268,7 +381,7 @@ func (r *runtimeImpl) startWorkers() error {
 
 func (r *runtimeImpl) stopWorkers() {
 	r.logger.Info("stopping workers")
-	for _, w := range r.workers {
-		w.Stop()
+	for _, stop := range r.stopWorker {
+		stop()
 	}
 }

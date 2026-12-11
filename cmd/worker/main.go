@@ -1,6 +1,11 @@
 package main
 
 import (
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"go.uber.org/fx"
 	"go.uber.org/zap"
 
@@ -20,9 +25,46 @@ import (
 	"github.com/coinbase/chainstorage/sdk/services"
 )
 
+// forcedExitDelay bounds a shutdown this process started itself. No kubelet
+// kill follows a self-initiated stop, so a stop hook that hangs would leave the
+// pod Ready with nothing polling.
+const forcedExitDelay = 2 * time.Minute
+
 func main() {
-	manager := startManager()
+	os.Exit(run())
+}
+
+func run() int {
+	var workerFailed atomic.Bool
+	manager := startManager(shutdownOnWorkerFatalError(&workerFailed, forcedExitDelay, func() { os.Exit(1) }))
 	manager.WaitForInterrupt()
+	if workerFailed.Load() {
+		return 1
+	}
+	return 0
+}
+
+// shutdownOnWorkerFatalError ends the process once a Temporal worker has
+// stopped for good, so Kubernetes restarts the pod instead of leaving it Ready
+// with a task list nobody serves. It goes through the manager, not os.Exit, so
+// the workers of the other task lists are stopped with their stop timeout too.
+func shutdownOnWorkerFatalError(failed *atomic.Bool, forcedExitDelay time.Duration, forceExit func()) fx.Option {
+	return fx.Provide(func(manager services.SystemManager) cadence.WorkerFatalErrorHandler {
+		var once sync.Once
+		return func(string, error) {
+			failed.Store(true)
+			once.Do(func() {
+				time.AfterFunc(forcedExitDelay, func() {
+					manager.Logger().Error(
+						"worker did not shut down in time after a fatal error; forcing exit",
+						zap.Duration("waited", forcedExitDelay),
+					)
+					forceExit()
+				})
+				manager.Shutdown()
+			})
+		}
+	})
 }
 
 func startManager(opts ...fx.Option) services.SystemManager {
